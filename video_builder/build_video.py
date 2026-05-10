@@ -1,16 +1,3 @@
-#!/usr/bin/env python3
-"""
-Build a 30-60 second vertical health video with Gujarati narration and subtitles.
-
-Inputs (env vars):
-  SCRIPT_TEXT       - the Gujarati narration text
-  AUDIO_FILE        - path to the audio file (mp3/wav)
-  IMAGE_QUERY       - English keywords for Pexels image search
-  TITLE             - Gujarati title shown on the first slide
-  PEXELS_API_KEY    - Pexels API key
-  OUTPUT_PATH       - where to write the mp4 (default: ./video.mp4)
-"""
-
 import os
 import math
 import tempfile
@@ -27,22 +14,19 @@ from moviepy.editor import (
     TextClip,
 )
 
-# Vertical 9:16 — works well in WhatsApp, Reels, Shorts
+
 VIDEO_W, VIDEO_H = 1080, 1920
 
-# ImageMagick name for the Gujarati font installed via fonts-noto.
-# If your image uses a different name, run `convert -list font | grep -i gujarati`
-# inside the container to find the right one.
 import glob
 import numpy as np
 from PIL import ImageDraw, ImageFont
 
 def text_to_imageclip(text, font_path, fontsize, color, max_width, duration,
                      stroke_color=None, stroke_width=0):
-    """Render Gujarati (or any) text via PIL → transparent ImageClip. No ImageMagick."""
+
     font = ImageFont.truetype(font_path, fontsize)
 
-    # word-wrap to max_width
+
     words, lines, current = text.split(), [], []
     for w in words:
         test = " ".join(current + [w])
@@ -122,13 +106,10 @@ def fit_to_canvas(src: Path, dst: Path, w: int, h: int):
 
 
 def make_kenburns_clip(image_path: str, duration: float, w: int, h: int):
-    """Static slide. Ken Burns zoom disabled — moviepy time-varying resize causes the
-    last clip to be truncated when concatenated. Add it back via ImageSequenceClip later."""
     return ImageClip(image_path).set_duration(duration)
 
 
 def split_text(text: str, n_chunks: int):
-    """Split a script into n roughly-equal chunks, preferring sentence boundaries."""
     text = text.strip().replace("\n", " ")
     sentences, cur = [], ""
     for ch in text:
@@ -160,12 +141,12 @@ def main():
     work = Path(tempfile.mkdtemp())
     print(f"[+] Working dir: {work}", flush=True)
 
-    # 1) Audio
+
     audio = AudioFileClip(audio_file)
     duration = audio.duration
     print(f"[+] Audio duration: {duration:.1f}s", flush=True)
 
-    # 2) Images
+
     print(f"[+] Searching Pexels: {image_query}", flush=True)
     urls = search_pexels(image_query, pexels_key, count=5)
     if not urls:
@@ -184,10 +165,10 @@ def main():
     slide_dur = duration / n
     print(f"[+] {n} slides, {slide_dur:.1f}s each", flush=True)
 
-    # 3) Subtitle chunks
+
     chunks = split_text(script_text, n)
 
-    # 4) Compose slides
+
     clips = []
     for i, (img, chunk) in enumerate(zip(image_paths, chunks)):
         bg = make_kenburns_clip(img, slide_dur, VIDEO_W, VIDEO_H)
@@ -222,7 +203,7 @@ def main():
     final = concatenate_videoclips(clips, method="chain")
     final = final.set_audio(audio).set_duration(audio.duration)
 
-    # 5) Export
+
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     final.write_videofile(
         output_path,

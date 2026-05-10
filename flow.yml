@@ -32,9 +32,9 @@ tasks:
       include:
         - topics.json
     beforeCommands:
-      - pip install --quiet --root-user-action=ignore requests
+      - pip install --quiet --root-user-action=ignore requests kestra
     env:
-      ANTHROPIC_API_KEY: "{{ secret('ANTHROPIC_API_KEY') }}"
+      ANTHROPIC_API_KEY: "{{ kv('ANTHROPIC_API_KEY') }}"
     script: |
       import os, json, random, requests
       from kestra import Kestra
@@ -44,28 +44,46 @@ tasks:
 
       cat = random.choice(catalog["categories"])
       topic = random.choice(cat["topics"])
-      print(f"[+] Picked: {cat['name']} → {topic}", flush=True)
+      print(f"[+] Picked: {cat['name']} -> {topic}", flush=True)
 
-      prompt = f"""You write 45-second health-awareness videos for an elderly Gujarati audience.
+      intro = (
+          "You write health-awareness videos for an elderly Gujarati audience.\n"
+          "The script MUST have all five of the following sections, written as one "
+          "continuous Gujarati paragraph (no section labels in the output):\n\n"
+          "1. પ્રારંભ: Introduce the topic and why it matters to elderly people. "
+          "Minimum 4 sentences.\n"
+          "2. મુખ્ય હકીકત ૧: First key fact with detailed explanation and a daily-life "
+          "example. Minimum 5 sentences.\n"
+          "3. મુખ્ય હકીકત ૨: Second key fact with detailed explanation and a daily-life "
+          "example. Minimum 5 sentences.\n"
+          "4. મુખ્ય હકીકત ૩: Third key fact with detailed explanation and a daily-life "
+          "example. Minimum 5 sentences.\n"
+          "5. નિષ્કર્ષ: Practical takeaway and closing encouragement. Minimum 4 "
+          "sentences.\n\n"
+          f"Topic: {topic}\n"
+          f"Category: {cat['name']}\n\n"
+          "Output ONLY valid JSON with this exact structure. No preamble, no markdown:\n"
+      )
 
-      Topic: {topic}
-      Category: {cat['name']}
+      json_example = (
+          '{\n'
+          '  "title_gujarati": "<short Gujarati title, 4-6 words>",\n'
+          '  "image_query": "<2-4 English keywords for stock photo search>",\n'
+          '  "script": "<Gujarati narration in Gujarati script, 600-740 words, simple conversational language, 5-6 distinct points>",\n'
+          '  "sources": ["<authoritative source 1>", "<source 2>"]\n'
+          '}\n'
+      )
 
-      Output ONLY valid JSON with this exact structure. No preamble, no markdown fences:
-      {{
-        "title_gujarati": "<short Gujarati title, 4-6 words>",
-        "image_query": "<2-4 English keywords for stock photo search>",
-        "script": "<Gujarati narration in Gujarati script, around 110 words, simple conversational language>",
-        "sources": ["<authoritative source 1>", "<source 2>"]
-      }}
+      rules = (
+          "\nRules:\n"
+          "- The script field must contain at least 23 sentences total.\n"
+          "- Script in Gujarati script (ગુજરાતી) only, not Devanagari, not romanized.\n"
+          "- Simple words a 70-year-old would understand.\n"
+          "- Medically accurate and conservative; soften uncertain claims.\n"
+          "- Never recommend stopping medication.\n"
+      )
 
-      Rules:
-      - Script must be in Gujarati script (ગુજરાતી), not Devanagari, not romanized.
-      - Simple words a 70-year-old would understand.
-      - Medically accurate and conservative. If uncertain, soften with phrases
-        like "ઘણા ડોક્ટરો કહે છે" (many doctors say).
-      - Don't make absolute health claims; never recommend stopping medication.
-      """
+      prompt = intro + json_example + rules
 
       r = requests.post(
           "https://api.anthropic.com/v1/messages",
@@ -75,16 +93,15 @@ tasks:
               "content-type": "application/json",
           },
           json={
-              "model": "claude-haiku-4-5-20251001",
-              "max_tokens": 1500,
+              "model": "claude-sonnet-4-6",
+              "max_tokens": 5000,
               "messages": [{"role": "user", "content": prompt}],
           },
-          timeout=60,
+          timeout=300,
       )
       r.raise_for_status()
       text = r.json()["content"][0]["text"].strip()
       if text.startswith("```"):
-          # strip code fence if Claude added one anyway
           text = text.strip("`")
           if text.lower().startswith("json"):
               text = text[4:].strip()
@@ -108,41 +125,83 @@ tasks:
     beforeCommands:
       - pip install --quiet --root-user-action=ignore requests
     env:
-      SARVAM_API_KEY: "{{ secret('SARVAM_API_KEY') }}"
+      SARVAM_API_KEY: "{{ kv('SARVAM_API_KEY') }}"
       SCRIPT_TEXT: "{{ outputs.generate_content.vars.script }}"
     outputFiles:
       - "narration.wav"
     script: |
-      import os, base64, requests
+      import os, base64, io, wave, requests
 
-      r = requests.post(
-          "https://api.sarvam.ai/text-to-speech",
-          headers={
-              "api-subscription-key": os.environ["SARVAM_API_KEY"],
-              "Content-Type": "application/json",
-          },
-          json={
-              "text": os.environ["SCRIPT_TEXT"],
-              "target_language_code": "gu-IN",
-              "speaker": "anushka",       # try: anushka, manisha, vidya, arya
-              "model": "bulbul:v2",       # use bulbul:v3 if your account supports it
-              "pitch": 0,
-              "pace": 0.95,               # slightly slower for elderly listeners
-              "loudness": 1.0,
-              "speech_sample_rate": 22050,
-              "enable_preprocessing": True,
-          },
-          timeout=120,
-      )
-      if r.status_code >= 400:
-          print("Sarvam error:", r.status_code, r.text, flush=True)
-          r.raise_for_status()
+      script_text = os.environ["SCRIPT_TEXT"].strip()
+      print(f"[+] Script length: {len(script_text)} chars", flush=True)
 
-      audio_b64 = r.json()["audios"][0]
-      with open("narration.wav", "wb") as f:
-          f.write(base64.b64decode(audio_b64))
+      # Split at sentence boundaries into chunks of ~1400 chars (under Sarvam v2's 1500 limit)
+      def chunk_text(text, max_chars=1400):
+          sentences, cur = [], ""
+          for ch in text:
+              cur += ch
+              if ch in "।.!?":
+                  sentences.append(cur.strip())
+                  cur = ""
+          if cur.strip():
+              sentences.append(cur.strip())
+
+          chunks, current = [], ""
+          for s in sentences:
+              if not current:
+                  current = s
+              elif len(current) + 1 + len(s) <= max_chars:
+                  current += " " + s
+              else:
+                  chunks.append(current)
+                  current = s
+          if current:
+              chunks.append(current)
+          return chunks
+
+      chunks = chunk_text(script_text)
+      print(f"[+] Splitting into {len(chunks)} chunk(s)", flush=True)
+
+      audio_segments = []
+      for i, chunk in enumerate(chunks):
+          print(f"[+] Chunk {i+1}/{len(chunks)} ({len(chunk)} chars)", flush=True)
+          r = requests.post(
+              "https://api.sarvam.ai/text-to-speech",
+              headers={
+                  "api-subscription-key": os.environ["SARVAM_API_KEY"],
+                  "Content-Type": "application/json",
+              },
+              json={
+                  "text": chunk,
+                  "target_language_code": "gu-IN",
+                  "speaker": "anushka",
+                  "model": "bulbul:v2",
+                  "pitch": 0,
+                  "pace": 0.85,
+                  "loudness": 1.0,
+                  "speech_sample_rate": 22050,
+                  "enable_preprocessing": True,
+              },
+              timeout=120,
+          )
+          if r.status_code >= 400:
+              print("Sarvam error:", r.status_code, r.text, flush=True)
+              r.raise_for_status()
+          audio_segments.append(base64.b64decode(r.json()["audios"][0]))
+
+      # Concatenate WAVs at the frame level
+      sw = sr = nc = None
+      frames = []
+      for seg in audio_segments:
+          with wave.open(io.BytesIO(seg), "rb") as w:
+              sw, sr, nc = w.getsampwidth(), w.getframerate(), w.getnchannels()
+              frames.append(w.readframes(w.getnframes()))
+
+      with wave.open("narration.wav", "wb") as w:
+          w.setsampwidth(sw); w.setframerate(sr); w.setnchannels(nc)
+          for f in frames:
+              w.writeframes(f)
       print("[+] Voice generated", flush=True)
-
   # ─────────────────────────────────────────────
   # 3) Assemble the video
   # ─────────────────────────────────────────────
@@ -161,86 +220,52 @@ tasks:
       AUDIO_FILE: "narration.wav"
       IMAGE_QUERY: "{{ outputs.generate_content.vars.image_query }}"
       TITLE: "{{ outputs.generate_content.vars.title_gujarati }}"
-      PEXELS_API_KEY: "{{ secret('PEXELS_API_KEY') }}"
+      PEXELS_API_KEY: "{{ kv('PEXELS_API_KEY') }}"
       OUTPUT_PATH: "video.mp4"
     commands:
       - python /app/build_video.py
 
-  # ─────────────────────────────────────────────
-  # 4) Pause for human approval (keep ON for the first weeks)
-  # ─────────────────────────────────────────────
-  - id: review
-    type: io.kestra.plugin.core.flow.Pause
-    description: |
-      Topic: {{ outputs.generate_content.vars.topic_en }}
-      Title: {{ outputs.generate_content.vars.title_gujarati }}
-      Sources: {{ outputs.generate_content.vars.sources }}
-
-      Click on the build_video task above to download video.mp4, watch it,
-      then click 'Resume' here to send — or 'Kill' to discard.
-
-  # ─────────────────────────────────────────────
-  # 5) Send via WhatsApp (Twilio)
-  # ─────────────────────────────────────────────
-  # Twilio fetches the media from a public URL. The cleanest pattern:
-  # upload video.mp4 to S3/R2 with a presigned URL, then pass that URL
-  # in MediaUrl below. See README for the upload-to-R2 example.
-  #
-  # For first-time testing, you can disable this task (set disabled: true)
-  # and just download the video from the build_video output to send manually.
-
-  - id: upload
+  - id: send_telegram
     type: io.kestra.plugin.scripts.python.Script
-    description: "Upload video.mp4 to Cloudflare R2 and return a public URL."
-    disabled: true   # flip to false once R2 (or S3) creds are configured
+    description: "Send the video to mom on Telegram."
     taskRunner:
       type: io.kestra.plugin.scripts.runner.docker.Docker
     containerImage: python:3.11-slim
     beforeCommands:
-      - pip install --quiet --root-user-action=ignore boto3
+      - pip install --quiet --root-user-action=ignore requests
     inputFiles:
       video.mp4: "{{ outputs.build_video.outputFiles['video.mp4'] }}"
     env:
-      R2_ACCESS_KEY: "{{ secret('R2_ACCESS_KEY') }}"
-      R2_SECRET_KEY: "{{ secret('R2_SECRET_KEY') }}"
-      R2_ENDPOINT:   "{{ secret('R2_ENDPOINT') }}"   # e.g. https://<acct>.r2.cloudflarestorage.com
-      R2_BUCKET:     "{{ secret('R2_BUCKET') }}"
-      R2_PUBLIC_BASE: "{{ secret('R2_PUBLIC_BASE') }}"   # e.g. https://media.example.com
+      TELEGRAM_BOT_TOKEN: "{{ kv('TELEGRAM_BOT_TOKEN') }}"
+      TELEGRAM_CHAT_ID: "{{ kv('TELEGRAM_CHAT_ID') }}"
+      CAPTION: "આજનો આરોગ્ય વિડિયો: {{ outputs.generate_content.vars.title_gujarati }} 🌿"
     script: |
-      import os, uuid, boto3
-      from kestra import Kestra
+      import os, requests
 
-      key = f"videos/{uuid.uuid4().hex}.mp4"
-      s3 = boto3.client(
-          "s3",
-          endpoint_url=os.environ["R2_ENDPOINT"],
-          aws_access_key_id=os.environ["R2_ACCESS_KEY"],
-          aws_secret_access_key=os.environ["R2_SECRET_KEY"],
-      )
-      s3.upload_file("video.mp4", os.environ["R2_BUCKET"], key,
-                     ExtraArgs={"ContentType": "video/mp4"})
-      url = f"{os.environ['R2_PUBLIC_BASE'].rstrip('/')}/{key}"
-      print(f"[+] Public URL: {url}", flush=True)
-      Kestra.outputs({"url": url})
+      token = os.environ["TELEGRAM_BOT_TOKEN"]
+      chat_id = os.environ["TELEGRAM_CHAT_ID"]
+      caption = os.environ["CAPTION"]
 
-  - id: send_whatsapp
-    type: io.kestra.plugin.core.http.Request
-    description: "Send the video to mom on WhatsApp via Twilio."
-    disabled: true   # flip to false when ready
-    uri: "https://api.twilio.com/2010-04-01/Accounts/{{ secret('TWILIO_ACCOUNT_SID') }}/Messages.json"
-    method: POST
-    contentType: application/x-www-form-urlencoded
-    options:
-      basicAuthUser: "{{ secret('TWILIO_ACCOUNT_SID') }}"
-      basicAuthPassword: "{{ secret('TWILIO_AUTH_TOKEN') }}"
-    formData:
-      To: "{{ inputs.target_phone }}"
-      From: "whatsapp:+14155238886"     # Twilio sandbox number; replace with approved sender
-      Body: "આજનો આરોગ્ય વિડિયો: {{ outputs.generate_content.vars.title_gujarati }} 🌿"
-      MediaUrl: "{{ outputs.upload.vars.url }}"
+      url = f"https://api.telegram.org/bot{token}/sendVideo"
+      with open("video.mp4", "rb") as f:
+          r = requests.post(
+              url,
+              data={
+                  "chat_id": chat_id,
+                  "caption": caption,
+                  "supports_streaming": "true",
+              },
+              files={"video": ("video.mp4", f, "video/mp4")},
+              timeout=180,
+          )
+      print(f"[+] Status: {r.status_code}", flush=True)
+      print(f"[+] Response: {r.text[:300]}", flush=True)
+      r.raise_for_status()
+      print("[+] Sent!", flush=True)
 
 # Errors → log + notify (optional)
 errors:
   - id: notify_failure
     type: io.kestra.plugin.core.log.Log
     message: "Flow failed at task {{ task.id }}: {{ taskrun.id }}"
+
