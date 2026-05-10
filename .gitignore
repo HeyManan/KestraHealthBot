@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.mp4
+*.wav
+.env
+postgres_data/
+kestra_data/
+.DS_Store

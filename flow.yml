@@ -1,0 +1,246 @@
+id: gujarati-health-video
+namespace: family.health
+description: |
+  Generates a 30-60 second Gujarati health video using Claude (script),
+  Sarvam AI (TTS), Pexels (visuals), and FFmpeg (assembly).
+  Twice a week, Tuesday and Friday at 9am.
+
+inputs:
+  - id: target_phone
+    type: STRING
+    defaults: "whatsapp:+91XXXXXXXXXX"
+    description: "Recipient WhatsApp number, e.g. whatsapp:+919876543210"
+
+triggers:
+  - id: schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 9 * * 2,5"   # Tuesday and Friday, 09:00
+
+tasks:
+
+  # ─────────────────────────────────────────────
+  # 1) Pick a topic and write the Gujarati script
+  # ─────────────────────────────────────────────
+  - id: generate_content
+    type: io.kestra.plugin.scripts.python.Script
+    description: "Pick a topic and ask Claude to write the Gujarati script."
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    namespaceFiles:
+      enabled: true
+      include:
+        - topics.json
+    beforeCommands:
+      - pip install --quiet --root-user-action=ignore requests
+    env:
+      ANTHROPIC_API_KEY: "{{ secret('ANTHROPIC_API_KEY') }}"
+    script: |
+      import os, json, random, requests
+      from kestra import Kestra
+
+      with open("topics.json", encoding="utf-8") as f:
+          catalog = json.load(f)
+
+      cat = random.choice(catalog["categories"])
+      topic = random.choice(cat["topics"])
+      print(f"[+] Picked: {cat['name']} → {topic}", flush=True)
+
+      prompt = f"""You write 45-second health-awareness videos for an elderly Gujarati audience.
+
+      Topic: {topic}
+      Category: {cat['name']}
+
+      Output ONLY valid JSON with this exact structure. No preamble, no markdown fences:
+      {{
+        "title_gujarati": "<short Gujarati title, 4-6 words>",
+        "image_query": "<2-4 English keywords for stock photo search>",
+        "script": "<Gujarati narration in Gujarati script, around 110 words, simple conversational language>",
+        "sources": ["<authoritative source 1>", "<source 2>"]
+      }}
+
+      Rules:
+      - Script must be in Gujarati script (ગુજરાતી), not Devanagari, not romanized.
+      - Simple words a 70-year-old would understand.
+      - Medically accurate and conservative. If uncertain, soften with phrases
+        like "ઘણા ડોક્ટરો કહે છે" (many doctors say).
+      - Don't make absolute health claims; never recommend stopping medication.
+      """
+
+      r = requests.post(
+          "https://api.anthropic.com/v1/messages",
+          headers={
+              "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+              "anthropic-version": "2023-06-01",
+              "content-type": "application/json",
+          },
+          json={
+              "model": "claude-haiku-4-5-20251001",
+              "max_tokens": 1500,
+              "messages": [{"role": "user", "content": prompt}],
+          },
+          timeout=60,
+      )
+      r.raise_for_status()
+      text = r.json()["content"][0]["text"].strip()
+      if text.startswith("```"):
+          # strip code fence if Claude added one anyway
+          text = text.strip("`")
+          if text.lower().startswith("json"):
+              text = text[4:].strip()
+
+      data = json.loads(text)
+      data["topic_en"] = topic
+      data["category"] = cat["name"]
+      print(f"[+] Title: {data['title_gujarati']}", flush=True)
+      print(f"[+] Image query: {data['image_query']}", flush=True)
+      Kestra.outputs(data)
+
+  # ─────────────────────────────────────────────
+  # 2) Generate Gujarati voice narration (Sarvam AI)
+  # ─────────────────────────────────────────────
+  - id: generate_voice
+    type: io.kestra.plugin.scripts.python.Script
+    description: "Convert the script to Gujarati audio using Sarvam Bulbul."
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install --quiet --root-user-action=ignore requests
+    env:
+      SARVAM_API_KEY: "{{ secret('SARVAM_API_KEY') }}"
+      SCRIPT_TEXT: "{{ outputs.generate_content.vars.script }}"
+    outputFiles:
+      - "narration.wav"
+    script: |
+      import os, base64, requests
+
+      r = requests.post(
+          "https://api.sarvam.ai/text-to-speech",
+          headers={
+              "api-subscription-key": os.environ["SARVAM_API_KEY"],
+              "Content-Type": "application/json",
+          },
+          json={
+              "text": os.environ["SCRIPT_TEXT"],
+              "target_language_code": "gu-IN",
+              "speaker": "anushka",       # try: anushka, manisha, vidya, arya
+              "model": "bulbul:v2",       # use bulbul:v3 if your account supports it
+              "pitch": 0,
+              "pace": 0.95,               # slightly slower for elderly listeners
+              "loudness": 1.0,
+              "speech_sample_rate": 22050,
+              "enable_preprocessing": True,
+          },
+          timeout=120,
+      )
+      if r.status_code >= 400:
+          print("Sarvam error:", r.status_code, r.text, flush=True)
+          r.raise_for_status()
+
+      audio_b64 = r.json()["audios"][0]
+      with open("narration.wav", "wb") as f:
+          f.write(base64.b64decode(audio_b64))
+      print("[+] Voice generated", flush=True)
+
+  # ─────────────────────────────────────────────
+  # 3) Assemble the video
+  # ─────────────────────────────────────────────
+  - id: build_video
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Build the MP4: stock images + Ken Burns + Gujarati subtitles + narration."
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: gujarati-video-builder:latest
+    inputFiles:
+      narration.wav: "{{ outputs.generate_voice.outputFiles['narration.wav'] }}"
+    outputFiles:
+      - "video.mp4"
+    env:
+      SCRIPT_TEXT: "{{ outputs.generate_content.vars.script }}"
+      AUDIO_FILE: "narration.wav"
+      IMAGE_QUERY: "{{ outputs.generate_content.vars.image_query }}"
+      TITLE: "{{ outputs.generate_content.vars.title_gujarati }}"
+      PEXELS_API_KEY: "{{ secret('PEXELS_API_KEY') }}"
+      OUTPUT_PATH: "video.mp4"
+    commands:
+      - python /app/build_video.py
+
+  # ─────────────────────────────────────────────
+  # 4) Pause for human approval (keep ON for the first weeks)
+  # ─────────────────────────────────────────────
+  - id: review
+    type: io.kestra.plugin.core.flow.Pause
+    description: |
+      Topic: {{ outputs.generate_content.vars.topic_en }}
+      Title: {{ outputs.generate_content.vars.title_gujarati }}
+      Sources: {{ outputs.generate_content.vars.sources }}
+
+      Click on the build_video task above to download video.mp4, watch it,
+      then click 'Resume' here to send — or 'Kill' to discard.
+
+  # ─────────────────────────────────────────────
+  # 5) Send via WhatsApp (Twilio)
+  # ─────────────────────────────────────────────
+  # Twilio fetches the media from a public URL. The cleanest pattern:
+  # upload video.mp4 to S3/R2 with a presigned URL, then pass that URL
+  # in MediaUrl below. See README for the upload-to-R2 example.
+  #
+  # For first-time testing, you can disable this task (set disabled: true)
+  # and just download the video from the build_video output to send manually.
+
+  - id: upload
+    type: io.kestra.plugin.scripts.python.Script
+    description: "Upload video.mp4 to Cloudflare R2 and return a public URL."
+    disabled: true   # flip to false once R2 (or S3) creds are configured
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install --quiet --root-user-action=ignore boto3
+    inputFiles:
+      video.mp4: "{{ outputs.build_video.outputFiles['video.mp4'] }}"
+    env:
+      R2_ACCESS_KEY: "{{ secret('R2_ACCESS_KEY') }}"
+      R2_SECRET_KEY: "{{ secret('R2_SECRET_KEY') }}"
+      R2_ENDPOINT:   "{{ secret('R2_ENDPOINT') }}"   # e.g. https://<acct>.r2.cloudflarestorage.com
+      R2_BUCKET:     "{{ secret('R2_BUCKET') }}"
+      R2_PUBLIC_BASE: "{{ secret('R2_PUBLIC_BASE') }}"   # e.g. https://media.example.com
+    script: |
+      import os, uuid, boto3
+      from kestra import Kestra
+
+      key = f"videos/{uuid.uuid4().hex}.mp4"
+      s3 = boto3.client(
+          "s3",
+          endpoint_url=os.environ["R2_ENDPOINT"],
+          aws_access_key_id=os.environ["R2_ACCESS_KEY"],
+          aws_secret_access_key=os.environ["R2_SECRET_KEY"],
+      )
+      s3.upload_file("video.mp4", os.environ["R2_BUCKET"], key,
+                     ExtraArgs={"ContentType": "video/mp4"})
+      url = f"{os.environ['R2_PUBLIC_BASE'].rstrip('/')}/{key}"
+      print(f"[+] Public URL: {url}", flush=True)
+      Kestra.outputs({"url": url})
+
+  - id: send_whatsapp
+    type: io.kestra.plugin.core.http.Request
+    description: "Send the video to mom on WhatsApp via Twilio."
+    disabled: true   # flip to false when ready
+    uri: "https://api.twilio.com/2010-04-01/Accounts/{{ secret('TWILIO_ACCOUNT_SID') }}/Messages.json"
+    method: POST
+    contentType: application/x-www-form-urlencoded
+    options:
+      basicAuthUser: "{{ secret('TWILIO_ACCOUNT_SID') }}"
+      basicAuthPassword: "{{ secret('TWILIO_AUTH_TOKEN') }}"
+    formData:
+      To: "{{ inputs.target_phone }}"
+      From: "whatsapp:+14155238886"     # Twilio sandbox number; replace with approved sender
+      Body: "આજનો આરોગ્ય વિડિયો: {{ outputs.generate_content.vars.title_gujarati }} 🌿"
+      MediaUrl: "{{ outputs.upload.vars.url }}"
+
+# Errors → log + notify (optional)
+errors:
+  - id: notify_failure
+    type: io.kestra.plugin.core.log.Log
+    message: "Flow failed at task {{ task.id }}: {{ taskrun.id }}"

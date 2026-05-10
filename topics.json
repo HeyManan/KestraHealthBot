@@ -1,0 +1,64 @@
+{
+  "categories": [
+    {
+      "name": "myth_vs_fact",
+      "topics": [
+        "Drinking 8 glasses of water daily is mandatory for everyone",
+        "Eating after 8pm causes weight gain",
+        "Sugar causes diabetes directly",
+        "Cracking knuckles causes arthritis",
+        "Eating eggs raises cholesterol dangerously",
+        "Brown sugar is healthier than white sugar",
+        "You should not bathe right after eating"
+      ]
+    },
+    {
+      "name": "vitamins_minerals",
+      "topics": [
+        "Vitamin B12 sources for vegetarians",
+        "Iron-rich Indian foods to prevent anemia",
+        "Calcium beyond milk - 5 alternative sources",
+        "Vitamin D from sunlight - the right amount",
+        "Magnesium foods that improve sleep",
+        "Zinc sources for immunity",
+        "Folic acid foods especially for women"
+      ]
+    },
+    {
+      "name": "healthy_recipes",
+      "topics": [
+        "Methi thepla - diabetic-friendly version",
+        "Sprouts chaat - high protein snack",
+        "Ragi dosa - calcium-rich breakfast",
+        "Moong dal khichdi for digestion",
+        "Lauki juice - benefits and the right way",
+        "Til ladoo for winter immunity",
+        "Bajra rotla - iron and fiber"
+      ]
+    },
+    {
+      "name": "everyday_habits",
+      "topics": [
+        "Why morning sunlight matters - 10 minutes is enough",
+        "How to read a food label - sugar hidden names",
+        "The right way to sit while eating",
+        "Walking after meals - 10 minutes science",
+        "How much salt is too much in a day",
+        "Right water temperature for drinking",
+        "Why chewing food 20 times helps"
+      ]
+    },
+    {
+      "name": "common_concerns",
+      "topics": [
+        "Knee pain - simple home exercises",
+        "Acidity - foods that help and hurt",
+        "Constipation - what to eat first thing in morning",
+        "High BP - 3 foods to add, 3 to reduce",
+        "Diabetes - understanding sugar spikes after meals",
+        "Cholesterol - good vs bad in simple words",
+        "Thyroid - foods to be careful with"
+      ]
+    }
+  ]
+}
